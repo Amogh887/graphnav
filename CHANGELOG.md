@@ -14,12 +14,15 @@ Measured on 70 ContextBench cases (50 django, 20 cli/cli), 15 material-ui cases 
 - **Staleness detection catches every change.** The old check compared modification times only and stopped at directory depth 4. It missed deep edits, renames and deleted files. In a git repo it now fingerprints `git status` (HEAD plus changed source files), and outside git it walks the whole tree.
 - **The query that triggers a background rebuild says so.** `find`, `neighbors`, `impact` and the MCP tools note that results may be stale while the rebuild runs.
 - **Edits made during a rebuild are no longer lost.** A stale query that arrives while a rebuild is running sets a pending flag. The rebuild runs once more when it finishes.
+- **Stale queries during the rebuild cooldown no longer wait for a later query.** If a rebuild had finished in the last 60 s, a stale query only set the pending flag, and nothing acted on it until another query arrived. The query now schedules a background rebuild that waits out the rest of the cooldown, then rebuilds only if the graph is still stale.
+- **`graphnav map` finds source files at any depth.** Service and single-project detection stopped at directory depth 4, so a repo whose code lived deeper got "No source code found". The search now walks the whole tree, still skipping vendored, build and dot directories.
 - **Django's own `django/db/migrations/` source was invisible to ranking.** The generated-file filter excluded every path containing `/migrations/`. It now excludes only numbered migration files (`migrations/0001_*.py`).
 - **Manifests (`go.mod`, `go.sum`, `package.json`, `pyproject.toml`, and others) can now be ranked as files.** Manifest keys are still excluded from symbol search.
 - **GraphNav now prefers the `graphify` installed alongside it.** Before, an older global `graphify` on `PATH` shadowed the pinned version. Set `GRAPHNAV_GRAPHIFY` to use a specific binary.
 
 ### Changed
 - **File bodies are indexed.** Identifiers from the first 40 KB of each file are added to its ranking tokens. Reads are confined to the repository root. Turn this off with `query.index_file_bodies = false`. On django the first index build takes about 2.4 s instead of 1.0 s.
+- **Ranking is faster and uses less memory with body indexing.** The index stores per-file term counts and document lengths once at build time instead of token lists that were recounted on every query. On django, 20 queries take 0.11 s instead of 0.93 s and the index uses about 29 MB instead of 93 MB. Scores are unchanged.
 - **Queries are cleaned and docs are demoted by default.** Issue and PR template boilerplate, HTML comments, URLs and long code fences are stripped from queries (`query.clean_query`). Docs rank below code at equal relevance (`query.demote_docs`).
 - **`query.top_k` defaults to 10 (was 5).**
 - **The git-recency boost is off by default** (`recency_boost_weight` 0.0, was 0.2). **All edge relations weigh 1.0 by default.** Neither changed results in benchmarks. Both settings still accept overrides.

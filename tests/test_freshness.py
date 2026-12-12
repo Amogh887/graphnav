@@ -363,12 +363,14 @@ class TestRebuildPending:
         os.utime(graph, (time.time() - 100, time.time() - 100))
         return tmp_path
 
-    def test_pending_written_during_cooldown(self, tmp_path, allow_auto, fake_popen):
+    def test_cooldown_spawns_delayed_rebuild_and_clears_pending(self, tmp_path, allow_auto, fake_popen):
         root = self._stale_repo(tmp_path)
+        (root / "graphify-out" / REBUILD_PENDING_NAME).write_text("x")
         (root / "graphify-out" / ".graphnav-rebuild.pid").write_text("999999999")
-        assert maybe_auto_rebuild(str(root)) is False
-        fake_popen.assert_not_called()
-        assert (root / "graphify-out" / REBUILD_PENDING_NAME).exists()
+        assert maybe_auto_rebuild(str(root)) is True
+        fake_popen.assert_called_once()
+        assert "--delay" in fake_popen.call_args[0][0]
+        assert not (root / "graphify-out" / REBUILD_PENDING_NAME).exists()
 
     def test_pending_written_while_rebuild_running(self, tmp_path, allow_auto, fake_popen):
         root = self._stale_repo(tmp_path)

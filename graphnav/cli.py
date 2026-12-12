@@ -28,6 +28,7 @@ def _run_mono_command(cmd: str, argv: list[str]) -> None:
     if cmd == "map":
         parser.add_argument("--dry-run", action="store_true", help="Detect services and print the plan without invoking graphify")
         parser.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
+        parser.add_argument("--delay", type=float, default=0.0, help=argparse.SUPPRESS)
 
     args = parser.parse_args(argv)
     cfg = load_config(args.config)
@@ -41,6 +42,7 @@ def _run_mono_command(cmd: str, argv: list[str]) -> None:
             semantic=args.semantic,
             offline=args.offline,
             auto=args.auto,
+            delay=args.delay,
         )
     else:
         rc = multirepo.run_watch(

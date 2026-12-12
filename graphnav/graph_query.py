@@ -153,6 +153,11 @@ def _tokenize(s: str) -> list[str]:
     return toks
 
 
+class TokenCounts(Counter):
+    def count(self, token: str) -> int:
+        return self[token]
+
+
 class GraphIndex:
     _TYPE_WEIGHT = {"rationale": 3, "document": 2, "concept": 2, "code": 1}
 
@@ -175,7 +180,7 @@ class GraphIndex:
         nodes = [n for n in raw_nodes if isinstance(n, dict)] if isinstance(raw_nodes, list) else []
         weights = merge_relation_weights(relation_weights)
 
-        self.file_tokens: dict[str, list[str]] = defaultdict(list)
+        self.file_tokens: dict[str, TokenCounts] = defaultdict(TokenCounts)
         self.file_communities: dict[str, set[int]] = defaultdict(set)
         self.community_tokens: dict[int, set[str]] = defaultdict(set)
         self.file_neighbors: dict[str, dict[str, float]] = defaultdict(dict)
@@ -220,7 +225,9 @@ class GraphIndex:
                 continue
 
             weight = self._TYPE_WEIGHT.get(n.get("file_type", "code"), 1)
-            self.file_tokens[sf].extend(tokens * weight)
+            counts = self.file_tokens[sf]
+            for t in tokens:
+                counts[t] += weight
             if cid is not None:
                 self.file_communities[sf].add(cid)
 
@@ -228,32 +235,43 @@ class GraphIndex:
             stem_path = os.path.splitext(sf)[0]
             base_tokens = _tokenize(os.path.basename(stem_path))
             dir_tokens = _tokenize(os.path.dirname(stem_path))
-            self.file_tokens[sf].extend(base_tokens * 6)
-            self.file_tokens[sf].extend(dir_tokens * 2)
+            counts = self.file_tokens[sf]
+            for t in base_tokens:
+                counts[t] += 6
+            for t in dir_tokens:
+                counts[t] += 2
 
         if repo_root is not None and index_bodies:
             for sf in list(self.file_tokens.keys()):
-                self.file_tokens[sf].extend(_read_body_identifiers(repo_root, sf))
+                self.file_tokens[sf].update(_read_body_identifiers(repo_root, sf))
 
         self._N = len(self.file_tokens)
-        self._avgdl = (
-            sum(len(t) for t in self.file_tokens.values()) / max(self._N, 1)
-        )
+        self._doc_len: dict[str, int] = {sf: counts.total() for sf, counts in self.file_tokens.items()}
+        self._avgdl = sum(self._doc_len.values()) / max(self._N, 1)
         self._df: dict[str, int] = defaultdict(int)
-        for tokens in self.file_tokens.values():
-            for t in set(tokens):
+        for counts in self.file_tokens.values():
+            for t in counts:
                 self._df[t] += 1
+        self._idf: dict[str, float] = {}
+
+    def _idf_for(self, token: str) -> float:
+        idf = self._idf.get(token)
+        if idf is None:
+            df = self._df[token]
+            idf = math.log((self._N - df + 0.5) / (df + 0.5) + 1)
+            self._idf[token] = idf
+        return idf
 
     def _bm25(self, query_tokens: list[str], sf: str, k1: float, b: float) -> float:
-        doc = self.file_tokens.get(sf, [])
-        dl = len(doc)
-        tf_counts = Counter(doc)
+        tf_counts = self.file_tokens.get(sf)
+        if tf_counts is None:
+            tf_counts = TokenCounts()
+        dl = self._doc_len.get(sf, 0)
         score = 0.0
         for t in query_tokens:
-            df = self._df.get(t)
-            if not df:
+            if not self._df.get(t):
                 continue
-            idf = math.log((self._N - df + 0.5) / (df + 0.5) + 1)
+            idf = self._idf_for(t)
             tf = tf_counts[t]
             tf_norm = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * dl / self._avgdl))
             score += idf * tf_norm

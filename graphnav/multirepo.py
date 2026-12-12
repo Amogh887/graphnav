@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -238,11 +239,14 @@ class BridgeRow:
     remote_loc: str = ""
 
 
-def _has_source_files(path: str, max_depth: int = 4, skip_dirs: frozenset[str] = SKIP_DIRS) -> bool:
+def _has_source_files(
+    path: str,
+    max_depth: int | None = None,
+    skip_dirs: frozenset[str] = SKIP_DIRS,
+) -> bool:
     base = path.rstrip(os.sep).count(os.sep)
     for dirpath, dirnames, filenames in os.walk(path):
-        depth = dirpath.count(os.sep) - base
-        if depth >= max_depth:
+        if max_depth is not None and dirpath.count(os.sep) - base >= max_depth:
             dirnames[:] = []
         else:
             dirnames[:] = [
@@ -559,20 +563,21 @@ def _consume_rebuild_pending(root: str) -> bool:
         return False
 
 
-def _rebuild_blocked(pid_path: str) -> bool:
+def _rebuild_blocked(pid_path: str) -> tuple[bool, float]:
     try:
         st = os.stat(pid_path)
         with open(pid_path) as f:
             pid = int(f.read().strip() or 0)
     except (OSError, ValueError):
-        return False
+        return False, 0.0
     if pid > 0:
         try:
             os.kill(pid, 0)
-            return True
+            return True, 0.0
         except OSError:
             pass
-    return time.time() - st.st_mtime < AUTO_REBUILD_COOLDOWN
+    remaining = AUTO_REBUILD_COOLDOWN - (time.time() - st.st_mtime)
+    return False, min(max(remaining, 0.0), AUTO_REBUILD_COOLDOWN)
 
 
 def maybe_auto_rebuild(root: str, enabled: bool = True) -> bool:
@@ -587,14 +592,19 @@ def maybe_auto_rebuild(root: str, enabled: bool = True) -> bool:
     except OSError:
         return False
     pid_path = os.path.join(out_dir, ".graphnav-rebuild.pid")
-    if _rebuild_blocked(pid_path):
+    running, cooldown_remaining = _rebuild_blocked(pid_path)
+    if running:
         _mark_rebuild_pending(root)
         return False
+    argv = [sys.executable, "-m", "graphnav.cli", "map", "--auto"]
+    if cooldown_remaining > 0:
+        argv += ["--delay", f"{cooldown_remaining:.3f}"]
+    argv += ["--root", root]
     log_path = os.path.join(out_dir, "auto-rebuild.log")
     try:
         with open(log_path, "ab") as log:
             proc = subprocess.Popen(
-                [sys.executable, "-m", "graphnav.cli", "map", "--auto", "--root", root],
+                argv,
                 stdout=log, stderr=log, start_new_session=True,
                 env=_build_subprocess_env(root),
             )
@@ -992,7 +1002,7 @@ def build_context_pack(
             return (
                 f"# Context for: {task}\n\n"
                 "Knowledge graph is being built automatically in the background — "
-                "retry this in ~30s.\n"
+                "retry this in about a minute.\n"
             )
         return (
             f"# Context for: {task}\n\n"
@@ -1133,7 +1143,7 @@ def build_context_pack_inline(
             return (
                 f"# Context for: {task}\n\n"
                 "Knowledge graph is being built automatically in the background — "
-                "retry this in ~30s.\n"
+                "retry this in about a minute.\n"
             )
         return f"# Context for: {task}\n\nNo knowledge graph found.\n"
     if skip_patterns is None:
@@ -1256,7 +1266,15 @@ def run_map(
     semantic: bool = False,
     offline: bool = False,
     auto: bool = False,
+    delay: float = 0.0,
 ) -> int:
+    delay = min(max(delay, 0.0), AUTO_REBUILD_COOLDOWN) if math.isfinite(delay) else 0.0
+    if delay > 0 and not dry_run:
+        time.sleep(delay)
+        abs_root = os.path.abspath(root)
+        if not graph_is_stale(abs_root):
+            _consume_rebuild_pending(abs_root)
+            return 0
     rc = _run_map_once(root, mono_cfg, backend_override, dry_run, semantic, offline)
     if not auto or dry_run or rc != 0:
         return rc
