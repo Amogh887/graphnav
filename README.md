@@ -333,21 +333,23 @@ context_top_files = 8              # max files returned by context command
 extra_skip_dirs = []               # extra directory names to skip during service detection
 
 [query]
+top_k = 10                         # files returned by `graphnav run` / --list-files
 edge_boost_weight = 0.4            # boost files connected to high-ranking files via graph edges (0 disables)
-recency_boost_weight = 0.2         # nudge files touched in recent git commits higher (0 disables)
+index_file_bodies = true           # also index identifiers from inside each file (first 40 KB)
+clean_query = true                 # strip issue/PR template boilerplate, HTML comments and URLs from the query
+demote_docs = true                 # rank docs (.md, .rst, .txt) below code at equal relevance
+recency_boost_weight = 0.0         # optional: nudge files touched in recent git commits higher
 
-# Per-relation weights for edge expansion (a "calls" edge counts more than "references")
+# Optional per-relation weights for edge expansion (all relations default to 1.0)
 [query.edge_relation_weights]
 calls = 1.0
-inherits = 1.0
-imports = 0.6
-references = 0.3
+references = 0.5
 
 [graph]
 skip_patterns = ["node_modules", ".git", "graphify-out", "playwright-report"]
 ```
 
-How Graphify enhances GraphNav ranking: it is BM25 over graph symbols, plus a community boost, plus **relation-weighted call-edge expansion** — a file connected to a strong match gets pulled in even when its own text doesn't match the query (e.g. the endpoint you must edit for a "rate limit" task, reached from the matching `rate_limiter` symbol), with `calls`/`inherits` edges weighted above `imports` above `references`. A **git-recency** signal then nudges recently-changed files up. Set `edge_boost_weight = 0` or `recency_boost_weight = 0` to disable either.
+How Graphify enhances GraphNav ranking: it is BM25 over graph symbols, plus a community boost, plus identifiers from each file's body, plus **call-edge expansion** — a file connected to a strong match gets pulled in even when its own text doesn't match the query (e.g. the endpoint you must edit for a "rate limit" task, reached from the matching `rate_limiter` symbol). Queries are cleaned of issue/PR template boilerplate and docs rank below code at equal relevance. Set `edge_boost_weight = 0` to disable edge expansion; `recency_boost_weight` adds an optional git-recency nudge (off by default).
 
 ---
 
@@ -389,7 +391,7 @@ The generated `CLAUDE.md`, `AGENTS.md`, and `.github/copilot-instructions.md` ca
 ## Requirements
 
 - Python ≥ 3.11
-- `graphifyy` ≥ 0.8 (installed automatically)
+- `graphifyy[watch]` ≥ 0.8.34 (installed automatically; GraphNav prefers the `graphify` installed alongside it, or set `GRAPHNAV_GRAPHIFY` to a specific binary)
 - No API key required — `map`/`watch` build a free AST-only graph by default. A key for your chosen LLM backend (Anthropic, OpenAI, Gemini, or DeepSeek) is optional and only enriches semantic links; `context` and all queries are always free.
 
 ---

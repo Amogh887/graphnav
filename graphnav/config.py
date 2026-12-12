@@ -46,13 +46,16 @@ class GraphConfig:
 
 @dataclass
 class QueryConfig:
-    top_k: int = 5
+    top_k: int = 10
     community_boost_weight: float = 2.0
     bm25_k1: float = 1.5
     bm25_b: float = 0.75
     edge_boost_weight: float = 0.4
     edge_relation_weights: dict[str, float] = field(default_factory=dict)
-    recency_boost_weight: float = 0.2
+    recency_boost_weight: float = 0.0
+    index_file_bodies: bool = True
+    clean_query: bool = True
+    demote_docs: bool = True
 
 
 @dataclass
@@ -137,6 +140,9 @@ def _apply_toml(cfg: Config, data: dict, warnings: list[str] | None = None) -> C
             edge_boost_weight=q.get("edge_boost_weight", cfg.query.edge_boost_weight),
             edge_relation_weights=q.get("edge_relation_weights", cfg.query.edge_relation_weights),
             recency_boost_weight=q.get("recency_boost_weight", cfg.query.recency_boost_weight),
+            index_file_bodies=q.get("index_file_bodies", cfg.query.index_file_bodies),
+            clean_query=q.get("clean_query", cfg.query.clean_query),
+            demote_docs=q.get("demote_docs", cfg.query.demote_docs),
         )
     if "context" in data:
         c = data["context"]
@@ -198,7 +204,10 @@ def _coerce_types(cfg: Config, warnings: list[str]) -> None:
             if isinstance(w, bool) or not isinstance(w, (int, float)):
                 warnings.append(f"query.edge_relation_weights.{rel} has invalid value {w!r} — ignoring")
                 del cfg.query.edge_relation_weights[rel]
-    for section, key in (("mono", "auto_rebuild"), ("context", "show_scores")):
+    for section, key in (
+        ("mono", "auto_rebuild"), ("context", "show_scores"),
+        ("query", "index_file_bodies"), ("query", "clean_query"), ("query", "demote_docs"),
+    ):
         value = getattr(getattr(cfg, section), key)
         if not isinstance(value, bool):
             fallback = getattr(getattr(Config(), section), key)

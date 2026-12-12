@@ -415,7 +415,7 @@ class TestRunExtract:
         with patch("graphnav.multirepo.subprocess.Popen", return_value=mock_proc) as mock_popen:
             run_extract(svc, "/graphify", "claude", env={"ANTHROPIC_API_KEY": "sk-test"})
         args = mock_popen.call_args[0][0]
-        assert args == ["/graphify", "update", svc.abs_path]
+        assert args == ["/graphify", "update", svc.abs_path, "--force"]
         assert "--backend" not in args
         assert "no network, no LLM, no cost" in capsys.readouterr().err
 
@@ -441,18 +441,19 @@ class TestRunExtract:
         with patch("graphnav.multirepo.subprocess.Popen", return_value=mock_proc) as mock_popen:
             run_extract(svc, "/graphify", "claude", env={})
         args = mock_popen.call_args[0][0]
-        assert args == ["/graphify", "update", svc.abs_path]
+        assert args == ["/graphify", "update", svc.abs_path, "--force"]
         assert "--backend" not in args
 
-    def test_local_removes_stale_graph_before_update(self, tmp_path):
+    def test_local_forces_overwrite_without_deleting_graph(self, tmp_path):
         graph_path = tmp_path / "graphify-out" / "graph.json"
         graph_path.parent.mkdir(parents=True)
         graph_path.write_text('{"nodes": [1, 2, 3]}')
         svc = ServiceInfo("svc", str(tmp_path), str(graph_path))
         mock_proc = make_mock_proc(0)
-        with patch("graphnav.multirepo.subprocess.Popen", return_value=mock_proc):
+        with patch("graphnav.multirepo.subprocess.Popen", return_value=mock_proc) as mock_popen:
             run_extract(svc, "/graphify", "claude", env={})
-        assert not graph_path.exists()
+        assert graph_path.exists()
+        assert "--force" in mock_popen.call_args[0][0]
 
     def test_semantic_extract_keeps_existing_graph(self, tmp_path):
         graph_path = tmp_path / "graphify-out" / "graph.json"
@@ -1180,15 +1181,15 @@ def _write_overarching(root, cross=True, single=False):
 
 class TestRunMap:
     def test_graphify_not_found_returns_1(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: None)
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: None)
         assert run_map(str(tmp_path), MonoConfig()) == 1
 
     def test_no_services_returns_1(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         assert run_map(str(tmp_path), MonoConfig()) == 1
 
     def test_dry_run_prints_services_and_returns_0(self, two_svc_root, monkeypatch, capsys):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         rc = run_map(str(two_svc_root), MonoConfig(), dry_run=True)
         assert rc == 0
         out = capsys.readouterr().out
@@ -1197,7 +1198,7 @@ class TestRunMap:
         assert "[dry-run]" in out
 
     def test_dry_run_does_not_build(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         built = []
         monkeypatch.setattr("graphnav.multirepo.build_overarching_graph",
                             lambda *a, **kw: built.append(True) or 0)
@@ -1205,12 +1206,12 @@ class TestRunMap:
         assert built == []
 
     def test_overarching_failure_returns_1(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         monkeypatch.setattr("graphnav.multirepo.build_overarching_graph", lambda *a, **kw: 1)
         assert run_map(str(two_svc_root), MonoConfig()) == 1
 
     def test_failure_with_key_prints_backend_hint(self, two_svc_root, monkeypatch, capsys):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         monkeypatch.setattr("graphnav.multirepo.build_overarching_graph", lambda *a, **kw: 1)
         monkeypatch.setattr("graphnav.multirepo.backend_has_key", lambda *a, **kw: True)
         run_map(str(two_svc_root), MonoConfig(), semantic=True)
@@ -1219,7 +1220,7 @@ class TestRunMap:
         assert "free AST-only build failed" not in err
 
     def test_failure_without_key_prints_free_hint(self, two_svc_root, monkeypatch, capsys):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         monkeypatch.setattr("graphnav.multirepo.build_overarching_graph", lambda *a, **kw: 1)
         monkeypatch.setattr("graphnav.multirepo.backend_has_key", lambda *a, **kw: False)
         run_map(str(two_svc_root), MonoConfig())
@@ -1227,7 +1228,7 @@ class TestRunMap:
         assert "free AST-only build failed" in err
 
     def test_overarching_missing_file_returns_1(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         monkeypatch.setattr("graphnav.multirepo.build_overarching_graph", lambda *a, **kw: 0)
         assert run_map(str(two_svc_root), MonoConfig()) == 1
 
@@ -1239,7 +1240,7 @@ class TestRunMap:
             _write_overarching(root)
             return 0
 
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         monkeypatch.setattr("graphnav.multirepo.build_overarching_graph", fake_build)
         return seen
 
@@ -1270,17 +1271,17 @@ class TestRunMap:
         assert seen["semantic"] is False
 
     def test_dry_run_shows_local_mode(self, two_svc_root, monkeypatch, capsys):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         run_map(str(two_svc_root), MonoConfig(), dry_run=True)
         assert "local AST-only" in capsys.readouterr().out
 
     def test_dry_run_semantic_shows_semantic_mode(self, two_svc_root, monkeypatch, capsys):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         run_map(str(two_svc_root), MonoConfig(), dry_run=True, semantic=True)
         assert "semantic (LLM)" in capsys.readouterr().out
 
     def test_full_success_returns_0(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
 
         def fake_build(root, graphify_path, backend, timeout=1200, env=None, semantic=False):
             _write_overarching(root)
@@ -1290,7 +1291,7 @@ class TestRunMap:
         assert run_map(str(two_svc_root), MonoConfig()) == 0
 
     def test_writes_per_service_graphs(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         monkeypatch.setattr("graphnav.multirepo.build_overarching_graph",
                             lambda root, *a, **kw: _write_overarching(root) and 0 or 0)
         run_map(str(two_svc_root), MonoConfig())
@@ -1298,7 +1299,7 @@ class TestRunMap:
         assert (two_svc_root / "svc-b" / "graphify-out" / "graph.json").exists()
 
     def test_writes_bridges_map_and_copilot(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         monkeypatch.setattr("graphnav.multirepo.build_overarching_graph",
                             lambda root, *a, **kw: _write_overarching(root) and 0 or 0)
         run_map(str(two_svc_root), MonoConfig())
@@ -1309,7 +1310,7 @@ class TestRunMap:
         assert (two_svc_root / "AGENTS.md").exists()
 
     def test_cross_service_bridge_detected_and_reported(self, two_svc_root, monkeypatch, capsys):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         monkeypatch.setattr("graphnav.multirepo.build_overarching_graph",
                             lambda root, *a, **kw: _write_overarching(root, cross=True) and 0 or 0)
         run_map(str(two_svc_root), MonoConfig())
@@ -1320,7 +1321,7 @@ class TestRunMap:
         assert "server" in bridges_md
 
     def test_no_cross_service_when_no_links(self, two_svc_root, monkeypatch, capsys):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         monkeypatch.setattr("graphnav.multirepo.build_overarching_graph",
                             lambda root, *a, **kw: _write_overarching(root, cross=False) and 0 or 0)
         run_map(str(two_svc_root), MonoConfig())
@@ -1328,7 +1329,7 @@ class TestRunMap:
         assert "0 cross-service connection" in out
 
     def test_backend_override_passed(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         backends = []
 
         def fake_build(root, graphify_path, backend, timeout=1200, env=None, semantic=False):
@@ -1341,7 +1342,7 @@ class TestRunMap:
         assert backends == ["openai"]
 
     def test_config_backend_used_when_no_override(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         backends = []
 
         def fake_build(root, graphify_path, backend, timeout=1200, env=None, semantic=False):
@@ -1357,13 +1358,13 @@ class TestRunMap:
         d = tmp_path / "svc-a"
         d.mkdir()
         (d / "pyproject.toml").touch()
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         monkeypatch.setattr("graphnav.multirepo.build_overarching_graph",
                             lambda root, *a, **kw: _write_overarching(root, single=True) and 0 or 0)
         assert run_map(str(tmp_path), MonoConfig()) == 0
 
     def test_root_path_resolved_to_absolute(self, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         roots_seen = []
 
         def fake_resolve(root, markers, extra_skip_dirs=None):
@@ -1375,7 +1376,7 @@ class TestRunMap:
         assert os.path.isabs(roots_seen[0])
 
     def test_env_built_from_root(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         envs = []
 
         def fake_build(root, graphify_path, backend, timeout=1200, env=None, semantic=False):
@@ -1393,15 +1394,15 @@ class TestRunMap:
 
 class TestRunWatch:
     def test_graphify_not_found_returns_1(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: None)
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: None)
         assert run_watch(str(tmp_path), MonoConfig()) == 1
 
     def test_no_services_returns_1(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         assert run_watch(str(tmp_path), MonoConfig()) == 1
 
     def test_bootstrap_builds_when_overarching_missing(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         built = []
 
         def fake_build(root, graphify_path, backend, timeout=1200, env=None, semantic=False):
@@ -1418,7 +1419,7 @@ class TestRunWatch:
         assert built == [True]
 
     def test_skips_build_when_overarching_exists(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         _write_overarching(str(two_svc_root))
         built = []
         monkeypatch.setattr("graphnav.multirepo.build_overarching_graph",
@@ -1431,12 +1432,12 @@ class TestRunWatch:
         assert built == []
 
     def test_bootstrap_failure_returns_1(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         monkeypatch.setattr("graphnav.multirepo.build_overarching_graph", lambda *a, **kw: 1)
         assert run_watch(str(two_svc_root), MonoConfig()) == 1
 
     def test_keyboard_interrupt_returns_0(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         _write_overarching(str(two_svc_root))
         monkeypatch.setattr("graphnav.multirepo._refresh", lambda *a, **kw: {})
         monkeypatch.setattr("graphnav.multirepo.subprocess.Popen", lambda *a, **kw: make_mock_proc(None))
@@ -1445,7 +1446,7 @@ class TestRunWatch:
         assert run_watch(str(two_svc_root), MonoConfig()) == 0
 
     def test_keyboard_interrupt_terminates_watch_proc(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         _write_overarching(str(two_svc_root))
         monkeypatch.setattr("graphnav.multirepo._refresh", lambda *a, **kw: {})
         proc = make_mock_proc(None)
@@ -1457,7 +1458,7 @@ class TestRunWatch:
         assert proc.terminate.called
 
     def test_mtime_change_triggers_refresh(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         overarching = _write_overarching(str(two_svc_root))
 
         refreshes = []
@@ -1480,7 +1481,7 @@ class TestRunWatch:
         assert len(refreshes) >= 2
 
     def test_dead_watch_proc_restarted(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         _write_overarching(str(two_svc_root))
         monkeypatch.setattr("graphnav.multirepo._refresh", lambda *a, **kw: {})
 
@@ -1692,7 +1693,7 @@ class TestWriteIfChanged:
 
 class TestWatchDebounce:
     def test_refresh_waits_for_quiet_poll(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         overarching = _write_overarching(str(two_svc_root))
         refreshes = []
         monkeypatch.setattr("graphnav.multirepo._refresh",
@@ -1714,7 +1715,7 @@ class TestWatchDebounce:
         assert len(refreshes) == 2
 
     def test_continuous_churn_defers_refresh(self, two_svc_root, monkeypatch):
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         overarching = _write_overarching(str(two_svc_root))
         refreshes = []
         monkeypatch.setattr("graphnav.multirepo._refresh",

@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from graphnav import GraphNotFoundError
+from graphnav.pathsafe import safe_join
 
 
 @dataclass
@@ -29,15 +30,42 @@ ALLOWED_EXTENSIONS = {
 GENERATED_PATTERNS = (
     ".pb.go", ".pb.cc", ".pb.h", "_pb2.py", "_pb2.pyi", "_pb2_grpc.py",
     "pb2_grpc", "_grpc.pb.", "genproto/", "/generated/", ".generated.",
-    ".g.dart", "_pb.dart", "/migrations/",
+    ".g.dart", "_pb.dart",
 )
+
+MIGRATION_FILE = re.compile(r"/migrations/\d{4}_[^/]*\.py$", re.IGNORECASE)
+
+MANIFESTS = frozenset({
+    "go.mod", "go.sum", "package.json", "pyproject.toml", "setup.py",
+    "setup.cfg", "cargo.toml", "pom.xml",
+})
+
+CODE_EXT = frozenset({
+    ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".go", ".java", ".kt", ".kts", ".cs", ".rb", ".rs", ".php",
+    ".swift", ".scala", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+    ".hh", ".m", ".mm", ".lua", ".dart", ".ex", ".exs", ".clj",
+    ".cljs", ".groovy", ".vue", ".svelte", ".sql",
+})
+
+BODY_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+BODY_MAX_BYTES = 40000
+
+TEMPLATE_LINE = re.compile(
+    r"(?im)^\s*(?:[-*]\s*\[[ xX]\].*|thanks so much for your (?:pr|pull request).*|.*contributing guide.*|"
+    r"#+\s*(?:description|steps to reproduce|expected|actual|environment|"
+    r"context|your environment|search keywords).*)$"
+)
+
+DEMOTE_FACTOR = 0.5
+DEMOTE_POOL = 300
 
 DEFAULT_RELATION_WEIGHTS = {
     "calls": 1.0, "inherits": 1.0,
-    "imports": 0.6, "imports_from": 0.6, "method": 0.6, "contains": 0.6,
-    "references": 0.3, "uses": 0.3,
+    "imports": 1.0, "imports_from": 1.0, "method": 1.0, "contains": 1.0,
+    "references": 1.0, "uses": 1.0,
 }
-UNKNOWN_RELATION_WEIGHT = 0.5
+UNKNOWN_RELATION_WEIGHT = 1.0
 
 
 def merge_relation_weights(user: dict[str, float] | None) -> dict[str, float]:
@@ -49,9 +77,51 @@ def merge_relation_weights(user: dict[str, float] | None) -> dict[str, float]:
 
 def _is_rankable(source_file: str) -> bool:
     lower = source_file.lower()
+    if MIGRATION_FILE.search(lower):
+        return False
     if any(p in lower for p in GENERATED_PATTERNS):
         return False
+    if os.path.basename(lower) in MANIFESTS:
+        return True
     return os.path.splitext(lower)[1] in ALLOWED_EXTENSIONS
+
+
+def _is_code_file(source_file: str) -> bool:
+    lower = source_file.lower()
+    return os.path.splitext(lower)[1] in CODE_EXT or os.path.basename(lower) in MANIFESTS
+
+
+def clean_query(prompt: str) -> str:
+    prompt = re.sub(r"<!--.*?-->", " ", prompt, flags=re.S)
+    prompt = re.sub(r"https?://\S+", " ", prompt)
+    prompt = re.sub(
+        r"```.*?```", lambda m: m.group(0) if len(m.group(0)) < 600 else " ", prompt, flags=re.S
+    )
+    return TEMPLATE_LINE.sub(" ", prompt)
+
+
+def demote_docs(ranked: list[RankedFile], factor: float = DEMOTE_FACTOR) -> list[RankedFile]:
+    rescored = [
+        RankedFile(rf.source_file, rf.score if _is_code_file(rf.source_file) else rf.score * factor)
+        for rf in ranked
+    ]
+    return sorted(rescored, key=lambda rf: -rf.score)
+
+
+_clean_query = clean_query
+_demote_docs = demote_docs
+
+
+def _read_body_identifiers(repo_root: str, source_file: str) -> list[str]:
+    path = safe_join(repo_root, source_file)
+    if path is None or not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "rb") as f:
+            text = f.read(BODY_MAX_BYTES).decode("utf-8", errors="ignore")
+    except OSError:
+        return []
+    return _tokenize(" ".join(BODY_IDENT.findall(text)))
 
 
 _IDENT_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z][a-z]+|[a-z]+|[A-Z]+|[0-9]+")
@@ -92,6 +162,8 @@ class GraphIndex:
         skip_patterns: list[str],
         relation_weights: dict[str, float] | None = None,
         graph: dict | None = None,
+        repo_root: str | None = None,
+        index_bodies: bool = True,
     ):
         if graph is None:
             with open(graph_path, encoding="utf-8") as f:
@@ -159,6 +231,10 @@ class GraphIndex:
             self.file_tokens[sf].extend(base_tokens * 6)
             self.file_tokens[sf].extend(dir_tokens * 2)
 
+        if repo_root is not None and index_bodies:
+            for sf in list(self.file_tokens.keys()):
+                self.file_tokens[sf].extend(_read_body_identifiers(repo_root, sf))
+
         self._N = len(self.file_tokens)
         self._avgdl = (
             sum(len(t) for t in self.file_tokens.values()) / max(self._N, 1)
@@ -204,7 +280,11 @@ class GraphIndex:
         edge_boost_weight: float = 0.4,
         recency: dict[str, float] | None = None,
         recency_boost_weight: float = 0.0,
+        clean_query: bool = False,
+        demote_docs: bool = False,
     ) -> list[RankedFile]:
+        if clean_query:
+            prompt = _clean_query(prompt)
         qtoks = _tokenize(prompt)
         if not qtoks:
             return []
@@ -228,15 +308,13 @@ class GraphIndex:
             }
         else:
             scores = base
-        ranked = sorted(scores.items(), key=lambda x: -x[1])
-        if not ranked or ranked[0][1] <= 0:
+        ranked = [RankedFile(source_file=sf, score=sc) for sf, sc in sorted(scores.items(), key=lambda x: -x[1])]
+        if demote_docs:
+            ranked = _demote_docs(ranked[:max(top_k, DEMOTE_POOL)])
+        if not ranked or ranked[0].score <= 0:
             return []
-        floor = ranked[0][1] * keep_ratio
-        return [
-            RankedFile(source_file=sf, score=sc)
-            for sf, sc in ranked[:top_k]
-            if sc > 0 and sc >= floor
-        ]
+        floor = ranked[0].score * keep_ratio
+        return [rf for rf in ranked[:top_k] if rf.score > 0 and rf.score >= floor]
 
 
 def load_index(
@@ -263,8 +341,11 @@ def query_files(
     edge_boost_weight: float = 0.4,
     recency: dict[str, float] | None = None,
     recency_boost_weight: float = 0.0,
+    clean_query: bool = False,
+    demote_docs: bool = False,
 ) -> list[RankedFile]:
     return index.rank(
         prompt, top_k, community_boost_weight, bm25_k1, bm25_b, keep_ratio, edge_boost_weight,
         recency=recency, recency_boost_weight=recency_boost_weight,
+        clean_query=clean_query, demote_docs=demote_docs,
     )

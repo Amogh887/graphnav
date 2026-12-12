@@ -29,6 +29,7 @@ class GraphBundle:
     stamp: tuple[int, int]
     skip_key: tuple[str, ...]
     relation_key: tuple[tuple[str, float], ...]
+    body_key: tuple[bool, str]
     index: GraphIndex
     nav: GraphNav
     symbols_by_file: dict[str, list[tuple[str, str]]]
@@ -97,6 +98,8 @@ def _build_bundle(
     stamp: tuple[int, int],
     skip_key: tuple[str, ...],
     relation_key: tuple[tuple[str, float], ...],
+    repo_root: str,
+    index_bodies: bool,
 ) -> GraphBundle:
     from graphnav.multirepo import _symbols_by_file
 
@@ -108,8 +111,10 @@ def _build_bundle(
         stamp=stamp,
         skip_key=skip_key,
         relation_key=relation_key,
+        body_key=(index_bodies, repo_root),
         index=GraphIndex(
-            graph_path, skip_patterns, relation_weights=relation_weights, graph=graph
+            graph_path, skip_patterns, relation_weights=relation_weights, graph=graph,
+            repo_root=repo_root, index_bodies=index_bodies,
         ),
         nav=GraphNav(graph_path, skip_patterns, graph=graph),
         symbols_by_file=_symbols_by_file(graph),
@@ -123,6 +128,7 @@ def load_bundle(
     skip_patterns: list[str] | None = None,
     relation_weights: dict[str, float] | None = None,
     repo_root: str | None = None,
+    index_bodies: bool = True,
 ) -> GraphBundle:
     abs_graph = os.path.abspath(graph_path)
     stamp = graph_stamp(abs_graph)
@@ -135,11 +141,13 @@ def load_bundle(
     skip = list(skip_patterns) if skip_patterns is not None else list(DEFAULT_PACK_SKIP_PATTERNS)
     skip_key = tuple(skip)
     relation_key = tuple(sorted(merge_relation_weights(relation_weights).items()))
-    root = repo_root or os.path.dirname(os.path.dirname(abs_graph))
+    root = os.path.abspath(repo_root or os.path.dirname(os.path.dirname(abs_graph)))
+    body_key = (index_bodies, root)
 
     if _cache_disabled():
         bundle = _build_bundle(
-            abs_graph, skip, relation_weights, stamp, skip_key, relation_key
+            abs_graph, skip, relation_weights, stamp, skip_key, relation_key,
+            root, index_bodies,
         )
         _refresh_recency(bundle, root)
         return bundle
@@ -150,9 +158,11 @@ def load_bundle(
         or bundle.stamp != stamp
         or bundle.skip_key != skip_key
         or bundle.relation_key != relation_key
+        or bundle.body_key != body_key
     ):
         bundle = _build_bundle(
-            abs_graph, skip, relation_weights, stamp, skip_key, relation_key
+            abs_graph, skip, relation_weights, stamp, skip_key, relation_key,
+            root, index_bodies,
         )
         _refresh_recency(bundle, root)
         _MEMO[abs_graph] = bundle

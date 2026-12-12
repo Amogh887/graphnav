@@ -14,7 +14,7 @@ class TestMonoSubcommandDispatch:
         monkeypatch.setattr(sys, "argv", ["codex-graph", "map", "--root", str(tmp_path), "--dry-run"])
         calls = []
         monkeypatch.setattr(
-            "graphnav.multirepo.shutil.which", lambda _: "/graphify"
+            "graphnav.multirepo.find_graphify", lambda: "/graphify"
         )
         with pytest.raises(SystemExit) as exc:
             from graphnav.cli import main
@@ -23,7 +23,7 @@ class TestMonoSubcommandDispatch:
 
     def test_watch_dispatched_to_run_watch(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(sys, "argv", ["codex-graph", "watch", "--root", str(tmp_path)])
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: None)
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: None)
         with pytest.raises(SystemExit) as exc:
             from graphnav.cli import main
             main()
@@ -51,7 +51,7 @@ class TestMonoSubcommandDispatch:
         (tmp_path / "svc-b").mkdir()
         (tmp_path / "svc-b" / "package.json").touch()
         monkeypatch.setattr(sys, "argv", ["codex-graph", "map", "--root", str(tmp_path), "--dry-run"])
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         with pytest.raises(SystemExit) as exc:
             from graphnav.cli import main
             main()
@@ -62,7 +62,7 @@ class TestMonoSubcommandDispatch:
 
     def test_backend_flag_forwarded(self, tmp_path, monkeypatch):
         monkeypatch.setattr(sys, "argv", ["codex-graph", "map", "--root", str(tmp_path), "--backend", "openai", "--dry-run"])
-        monkeypatch.setattr("graphnav.multirepo.shutil.which", lambda _: "/graphify")
+        monkeypatch.setattr("graphnav.multirepo.find_graphify", lambda: "/graphify")
         with pytest.raises(SystemExit):
             from graphnav.cli import main
             main()

@@ -27,6 +27,7 @@ def _run_mono_command(cmd: str, argv: list[str]) -> None:
     parser.add_argument("--offline", action="store_true", help="Force the free local AST-only build even if an API key is present")
     if cmd == "map":
         parser.add_argument("--dry-run", action="store_true", help="Detect services and print the plan without invoking graphify")
+        parser.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
 
     args = parser.parse_args(argv)
     cfg = load_config(args.config)
@@ -39,6 +40,7 @@ def _run_mono_command(cmd: str, argv: list[str]) -> None:
             dry_run=args.dry_run,
             semantic=args.semantic,
             offline=args.offline,
+            auto=args.auto,
         )
     else:
         rc = multirepo.run_watch(
@@ -136,7 +138,12 @@ def _run_graph_query_command(kind: str, argv: list[str]) -> None:
 
     cfg = load_config(args.config)
     root = os.path.abspath(args.root)
-    multirepo.maybe_auto_rebuild(root, enabled=cfg.mono.auto_rebuild)
+    if multirepo.maybe_auto_rebuild(root, enabled=cfg.mono.auto_rebuild):
+        print(
+            "[graphnav] graph is older than your working tree; rebuilding in the background — "
+            "results below may be stale.",
+            file=sys.stderr,
+        )
     graph_path = multirepo._overarching_graph_path(root)
     if not os.path.exists(graph_path):
         print(f"Error: no knowledge graph at {graph_path}. Run `graphnav map` first.", file=sys.stderr)
@@ -155,6 +162,7 @@ def _run_graph_query_command(kind: str, argv: list[str]) -> None:
         nav = load_bundle(
             graph_path, cfg.graph.skip_patterns,
             relation_weights=cfg.query.edge_relation_weights, repo_root=root,
+            index_bodies=cfg.query.index_file_bodies,
         ).nav
     except (_json.JSONDecodeError, KeyError, OSError, ValueError, TypeError, AttributeError) as exc:
         print(f"Error: could not read {graph_path} ({type(exc).__name__}: {exc}).", file=sys.stderr)
@@ -295,6 +303,7 @@ def main() -> None:
                 graph_path, cfg.graph.skip_patterns,
                 relation_weights=cfg.query.edge_relation_weights,
                 repo_root=project_root,
+                index_bodies=cfg.query.index_file_bodies,
             )
         except GraphNotFoundError as e:
             print(f"Error: {e}", file=sys.stderr)
@@ -314,6 +323,8 @@ def main() -> None:
             edge_boost_weight=cfg.query.edge_boost_weight,
             recency=bundle.recency,
             recency_boost_weight=cfg.query.recency_boost_weight,
+            clean_query=cfg.query.clean_query,
+            demote_docs=cfg.query.demote_docs,
         )
 
     if args.list_files:

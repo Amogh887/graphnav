@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -7,9 +8,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import IO
 
 from graphnav.config import (
     BACKEND_KEY_VARS,
@@ -21,10 +24,16 @@ from graphnav.config import (
 from graphnav.pathsafe import safe_join
 
 
+def _is_executable_file(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def find_graphify() -> str | None:
-    path = shutil.which("graphify")
-    if path:
-        return path
+    override = os.environ.get("GRAPHNAV_GRAPHIFY", "").strip()
+    if override:
+        override = os.path.expanduser(override)
+        if _is_executable_file(override):
+            return override
     exe = "graphify.exe" if os.name == "nt" else "graphify"
     search_dirs = [os.path.dirname(sys.executable)]
     import sysconfig
@@ -42,9 +51,9 @@ def find_graphify() -> str | None:
             continue
         seen.add(d)
         candidate = os.path.join(d, exe)
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        if _is_executable_file(candidate):
             return candidate
-    return None
+    return shutil.which("graphify")
 
 
 def _any_subdir_has_marker(
@@ -296,6 +305,23 @@ def _stream_proc(proc: subprocess.Popen, timeout: int) -> int:
     return proc.returncode
 
 
+GRAPHIFY_FORCE_REFRESH_MIN = (0, 8, 34)
+
+
+def _graphify_version(graphify_path: str, env: dict[str, str]) -> tuple[int, int, int] | None:
+    try:
+        out = subprocess.run(
+            [graphify_path, "--version"], capture_output=True, text=True, timeout=10, env=env,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    stdout = out.stdout if isinstance(out.stdout, str) else ""
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", stdout)
+    if out.returncode != 0 or match is None:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
 def run_extract(
     service: ServiceInfo,
     graphify_path: str,
@@ -325,11 +351,19 @@ def run_extract(
                 "Use `graphnav map --semantic` for richer LLM-derived links.",
                 file=sys.stderr,
             )
-        try:
-            os.remove(service.graph_path)
-        except OSError:
-            pass
-        cmd = [graphify_path, "update", service.abs_path]
+        version = _graphify_version(graphify_path, resolved_env)
+        if version is not None and version < GRAPHIFY_FORCE_REFRESH_MIN:
+            min_text = ".".join(str(p) for p in GRAPHIFY_FORCE_REFRESH_MIN)
+            print(
+                f"[graphnav] graphify {'.'.join(str(p) for p in version)} keeps deleted symbols on update; "
+                f"rebuilding from scratch. Upgrade to graphifyy>={min_text} for rebuilds without query downtime.",
+                file=sys.stderr,
+            )
+            try:
+                os.remove(service.graph_path)
+            except OSError:
+                pass
+        cmd = [graphify_path, "update", service.abs_path, "--force"]
     print(f"[graphnav] extracting {service.name} ...", file=sys.stderr)
     proc = subprocess.Popen(
         cmd,
@@ -343,37 +377,202 @@ def run_extract(
 
 
 AUTO_REBUILD_COOLDOWN = 60.0
+GIT_STATUS_TIMEOUT = 5
+REBUILD_PENDING_NAME = ".graphnav-rebuild-pending"
 
 
-def _newest_source_mtime(root: str, max_depth: int = 4) -> float:
-    newest = 0.0
-    base = root.rstrip(os.sep).count(os.sep)
+def _walk_sources(root: str):
     for dirpath, dirnames, filenames in os.walk(root):
-        depth = dirpath.count(os.sep) - base
-        if depth >= max_depth:
-            dirnames[:] = []
-        else:
-            dirnames[:] = [
-                d for d in dirnames
-                if d not in SKIP_DIRS and not d.startswith(".")
-            ]
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in SKIP_DIRS and not d.startswith(".")
+        ]
         for fn in filenames:
             if os.path.splitext(fn)[1] in SOURCE_EXTENSIONS:
-                try:
-                    mt = os.stat(os.path.join(dirpath, fn)).st_mtime
-                except OSError:
-                    continue
-                if mt > newest:
-                    newest = mt
+                yield os.path.join(dirpath, fn)
+
+
+def _newest_source_mtime(root: str) -> float:
+    newest = 0.0
+    for path in _walk_sources(root):
+        try:
+            mt = os.stat(path).st_mtime
+        except OSError:
+            continue
+        if mt > newest:
+            newest = mt
     return newest
 
 
+def _is_fingerprinted_source(rel: str) -> bool:
+    parts = rel.replace(os.sep, "/").split("/")
+    if os.path.splitext(parts[-1])[1] not in SOURCE_EXTENSIONS:
+        return False
+    return not any(p in SKIP_DIRS or p.startswith(".") for p in parts[:-1])
+
+
+def _git_toplevel(root: str) -> str | None:
+    current = root
+    while True:
+        if os.path.exists(os.path.join(current, ".git")):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return None
+        current = parent
+
+
+def _stat_token(path: str) -> str:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return "-"
+    return f"{st.st_mtime_ns}:{st.st_size}"
+
+
+def _parse_porcelain_v2(output: str) -> tuple[str, list[str]]:
+    head = ""
+    paths: list[str] = []
+    entries = output.split("\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if not entry:
+            continue
+        kind = entry[0]
+        if kind == "#":
+            if entry.startswith("# branch.oid "):
+                head = entry[len("# branch.oid "):]
+        elif kind == "1":
+            fields = entry.split(" ", 8)
+            if len(fields) == 9:
+                paths.append(fields[8])
+        elif kind == "2":
+            fields = entry.split(" ", 9)
+            if len(fields) == 10:
+                paths.append(fields[9])
+            if i < len(entries):
+                paths.append(entries[i])
+                i += 1
+        elif kind == "u":
+            fields = entry.split(" ", 10)
+            if len(fields) == 11:
+                paths.append(fields[10])
+        elif kind in "?!" and len(entry) > 2:
+            paths.append(entry[2:])
+    return head, paths
+
+
+def _git_tree_fingerprint(root: str, toplevel: str) -> str | None:
+    out = subprocess.run(
+        [
+            "git", "-C", root, "--no-optional-locks", "status", "--porcelain=v2", "-z",
+            "--branch", "--untracked-files=all", "--no-renames", "--", ".",
+        ],
+        capture_output=True, text=True, timeout=GIT_STATUS_TIMEOUT,
+    )
+    if out.returncode != 0:
+        return None
+    head, paths = _parse_porcelain_v2(out.stdout)
+    entries: set[str] = set()
+    for path in paths:
+        abs_path = os.path.normpath(os.path.join(toplevel, path))
+        rel = os.path.relpath(abs_path, root)
+        if not _is_fingerprinted_source(rel):
+            continue
+        entries.add(f"{rel}\t{_stat_token(abs_path)}")
+    digest = hashlib.sha256()
+    digest.update(head.encode("utf-8", "surrogateescape"))
+    for line in sorted(entries):
+        digest.update(b"\n" + line.encode("utf-8", "surrogateescape"))
+    return "git:" + digest.hexdigest()
+
+
+def _fs_tree_fingerprint(root: str) -> str:
+    entries = []
+    for path in _walk_sources(root):
+        entries.append(f"{os.path.relpath(path, root)}\t{_stat_token(path)}")
+    digest = hashlib.sha256()
+    for line in sorted(entries):
+        digest.update(line.encode("utf-8", "surrogateescape") + b"\n")
+    return "fs:" + digest.hexdigest()
+
+
+def tree_fingerprint(root: str) -> str | None:
+    root = os.path.abspath(root)
+    toplevel = _git_toplevel(root)
+    if toplevel is not None:
+        try:
+            return _git_tree_fingerprint(root, toplevel)
+        except FileNotFoundError:
+            pass
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return _fs_tree_fingerprint(root)
+
+
+def _stored_tree_fingerprint(root: str) -> str | None:
+    try:
+        with open(_graph_meta_path(root), encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    value = meta.get("tree_fingerprint")
+    return value if isinstance(value, str) and value else None
+
+
 def graph_is_stale(root: str) -> bool:
+    root = os.path.abspath(root)
     try:
         graph_mtime = os.stat(_overarching_graph_path(root)).st_mtime
     except OSError:
         return True
-    return _newest_source_mtime(root) > graph_mtime + 1.0
+    stored = _stored_tree_fingerprint(root)
+    if stored is None:
+        return _newest_source_mtime(root) > graph_mtime + 1.0
+    current = tree_fingerprint(root)
+    if current is None:
+        return False
+    return current != stored
+
+
+def _rebuild_pending_path(root: str) -> str:
+    return os.path.join(root, "graphify-out", REBUILD_PENDING_NAME)
+
+
+def _mark_rebuild_pending(root: str) -> None:
+    try:
+        with open(_rebuild_pending_path(root), "w") as f:
+            f.write(time.strftime("%Y-%m-%dT%H:%M:%S"))
+    except OSError:
+        pass
+
+
+def _consume_rebuild_pending(root: str) -> bool:
+    try:
+        os.remove(_rebuild_pending_path(root))
+        return True
+    except OSError:
+        return False
+
+
+def _rebuild_blocked(pid_path: str) -> bool:
+    try:
+        st = os.stat(pid_path)
+        with open(pid_path) as f:
+            pid = int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return False
+    if pid > 0:
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            pass
+    return time.time() - st.st_mtime < AUTO_REBUILD_COOLDOWN
 
 
 def maybe_auto_rebuild(root: str, enabled: bool = True) -> bool:
@@ -388,30 +587,20 @@ def maybe_auto_rebuild(root: str, enabled: bool = True) -> bool:
     except OSError:
         return False
     pid_path = os.path.join(out_dir, ".graphnav-rebuild.pid")
-    try:
-        st = os.stat(pid_path)
-        with open(pid_path) as f:
-            pid = int(f.read().strip() or 0)
-        if pid > 0:
-            try:
-                os.kill(pid, 0)
-                return False
-            except OSError:
-                pass
-        if time.time() - st.st_mtime < AUTO_REBUILD_COOLDOWN:
-            return False
-    except (OSError, ValueError):
-        pass
+    if _rebuild_blocked(pid_path):
+        _mark_rebuild_pending(root)
+        return False
     log_path = os.path.join(out_dir, "auto-rebuild.log")
     try:
         with open(log_path, "ab") as log:
             proc = subprocess.Popen(
-                [sys.executable, "-m", "graphnav.cli", "map", "--root", root],
+                [sys.executable, "-m", "graphnav.cli", "map", "--auto", "--root", root],
                 stdout=log, stderr=log, start_new_session=True,
                 env=_build_subprocess_env(root),
             )
         with open(pid_path, "w") as f:
             f.write(str(proc.pid))
+        _consume_rebuild_pending(root)
         return True
     except OSError:
         return False
@@ -451,8 +640,12 @@ def _commits_between(root: str, a: str, b: str) -> int:
     return 0
 
 
-def write_graph_meta(root: str) -> None:
-    meta = {"built_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "git_sha": _git_sha(root)}
+def write_graph_meta(root: str, fingerprint: str | None = None) -> None:
+    meta = {
+        "built_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "git_sha": _git_sha(root),
+        "tree_fingerprint": fingerprint or tree_fingerprint(root),
+    }
     path = _graph_meta_path(root)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -817,6 +1010,7 @@ def build_context_pack(
         bundle = load_bundle(
             overarching_path, skip_patterns,
             relation_weights=query_cfg.edge_relation_weights, repo_root=root,
+            index_bodies=query_cfg.index_file_bodies,
         )
         ranked = query_files(
             task, bundle.index, top_files,
@@ -824,6 +1018,8 @@ def build_context_pack(
             edge_boost_weight=query_cfg.edge_boost_weight,
             recency=bundle.recency,
             recency_boost_weight=query_cfg.recency_boost_weight,
+            clean_query=query_cfg.clean_query,
+            demote_docs=query_cfg.demote_docs,
         )
         by_file = bundle.symbols_by_file
     except (json.JSONDecodeError, KeyError, OSError, ValueError, TypeError, AttributeError) as exc:
@@ -951,6 +1147,7 @@ def build_context_pack_inline(
         bundle = load_bundle(
             overarching_path, skip_patterns,
             relation_weights=query_cfg.edge_relation_weights, repo_root=root,
+            index_bodies=query_cfg.index_file_bodies,
         )
         ranked = query_files(
             task, bundle.index, top_files,
@@ -958,6 +1155,8 @@ def build_context_pack_inline(
             edge_boost_weight=query_cfg.edge_boost_weight,
             recency=bundle.recency,
             recency_boost_weight=query_cfg.recency_boost_weight,
+            clean_query=query_cfg.clean_query,
+            demote_docs=query_cfg.demote_docs,
         )
         by_file = bundle.symbols_by_file
     except (json.JSONDecodeError, KeyError, OSError, ValueError, TypeError, AttributeError) as exc:
@@ -1033,6 +1232,7 @@ def _refresh(
     services: list[ServiceInfo],
     overarching_graph_path: str,
     single: bool = False,
+    fingerprint: str | None = None,
 ) -> dict[str, list[BridgeRow]]:
     if single:
         bridges = {s.name: [] for s in services}
@@ -1044,7 +1244,7 @@ def _refresh(
         write_symbols_md(svc)
     write_monorepo_map(root, services)
     write_copilot_instructions(root, services)
-    write_graph_meta(root)
+    write_graph_meta(root, fingerprint)
     return bridges
 
 
@@ -1055,6 +1255,25 @@ def run_map(
     dry_run: bool = False,
     semantic: bool = False,
     offline: bool = False,
+    auto: bool = False,
+) -> int:
+    rc = _run_map_once(root, mono_cfg, backend_override, dry_run, semantic, offline)
+    if not auto or dry_run or rc != 0:
+        return rc
+    root = os.path.abspath(root)
+    if _consume_rebuild_pending(root) and graph_is_stale(root):
+        print("[graphnav] source changed during the rebuild — rebuilding once more ...", file=sys.stderr)
+        rc = _run_map_once(root, mono_cfg, backend_override, dry_run, semantic, offline)
+    return rc
+
+
+def _run_map_once(
+    root: str,
+    mono_cfg: MonoConfig,
+    backend_override: str | None,
+    dry_run: bool,
+    semantic: bool,
+    offline: bool,
 ) -> int:
     root = os.path.abspath(root)
     graphify_path = find_graphify()
@@ -1084,6 +1303,7 @@ def run_map(
     used_llm = use_semantic and backend_has_key(backend, env)
 
     print(f"[graphnav] Building knowledge graph for {shape} ...", file=sys.stderr)
+    fingerprint = tree_fingerprint(root)
     rc = build_overarching_graph(root, graphify_path, backend, env=env, semantic=use_semantic)
     if rc != 0 or not os.path.exists(overarching_path):
         print(f"Error: graphify extraction failed (exit {rc}).", file=sys.stderr)
@@ -1095,7 +1315,7 @@ def run_map(
         return 1
 
     try:
-        bridges = _refresh(root, services, overarching_path, single=single)
+        bridges = _refresh(root, services, overarching_path, single=single, fingerprint=fingerprint)
     except (OSError, json.JSONDecodeError) as exc:
         print(f"Error: extracted graph could not be read ({type(exc).__name__}: {exc}).", file=sys.stderr)
         print("  Re-run `graphnav map`; if it persists, delete graphify-out/ and try again.", file=sys.stderr)
@@ -1116,6 +1336,45 @@ def run_map(
     print(f"\nNothing else to run. Open the repo in your AI coding tool and start working.")
     print(f"(Optional: `graphnav watch` keeps the graph live as you edit.)")
     return 0
+
+
+WATCH_FAST_EXIT_SECONDS = 10.0
+WATCH_FAST_EXIT_LIMIT = 5
+WATCH_LOG_TAIL_BYTES = 8192
+
+
+def _read_log_tail(log: IO[bytes]) -> str:
+    try:
+        log.flush()
+        size = log.seek(0, os.SEEK_END)
+        log.seek(max(0, size - WATCH_LOG_TAIL_BYTES))
+        return log.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return ""
+
+
+def _last_nonempty_line(text: str) -> str:
+    for line in reversed(text.splitlines()):
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def _report_watch_failure(root: str, returncode: int | None, last_line: str, stderr_tail: str) -> None:
+    print(
+        f"[graphnav] ERROR: graphify watch exited within {WATCH_FAST_EXIT_SECONDS:.0f}s of starting "
+        f"{WATCH_FAST_EXIT_LIMIT} times in a row (last exit {returncode}); giving up.",
+        file=sys.stderr,
+    )
+    if last_line:
+        print(f"  graphify said: {last_line}", file=sys.stderr)
+    if "watchdog" in stderr_tail.lower():
+        print(
+            "  Fix: graphify watch needs the 'watchdog' package. Run: pip install 'graphifyy[watch]'",
+            file=sys.stderr,
+        )
+    else:
+        print(f"  Run `graphify watch {root}` directly to see the full error.", file=sys.stderr)
 
 
 def run_watch(
@@ -1154,13 +1413,15 @@ def run_watch(
     except (OSError, json.JSONDecodeError) as exc:
         _warn(f"could not read graph.json ({type(exc).__name__}) — will retry as it updates")
 
-    def _start_watch() -> subprocess.Popen:
-        return subprocess.Popen(
+    def _start_watch() -> tuple[subprocess.Popen, IO[bytes]]:
+        log = tempfile.TemporaryFile()
+        proc = subprocess.Popen(
             [graphify_path, "watch", root],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=log,
             env=env,
         )
+        return proc, log
 
     def _sigterm(_signum, _frame):
         raise KeyboardInterrupt
@@ -1170,10 +1431,11 @@ def run_watch(
     except (ValueError, OSError):
         pass
 
-    watch_proc = _start_watch()
+    watch_proc, watch_log = _start_watch()
     backoff = RestartBackoff()
     backoff.record_start(time.monotonic())
     restart_at: float | None = None
+    fast_exits = 0
     try:
         last_mtime = os.stat(overarching_path).st_mtime
     except OSError:
@@ -1208,11 +1470,20 @@ def run_watch(
             if watch_proc.poll() is not None:
                 now = time.monotonic()
                 if restart_at is None:
+                    stderr_tail = _read_log_tail(watch_log)
+                    last_line = _last_nonempty_line(stderr_tail)
+                    started_at = backoff.started_at if backoff.started_at is not None else now
+                    fast_exits = fast_exits + 1 if now - started_at < WATCH_FAST_EXIT_SECONDS else 0
+                    if fast_exits >= WATCH_FAST_EXIT_LIMIT:
+                        _report_watch_failure(root, watch_proc.returncode, last_line, stderr_tail)
+                        return 1
                     delay = backoff.next_delay(now)
-                    print(f"[graphnav] WARNING: graphify watch exited (exit {watch_proc.returncode}), restarting in {delay:.0f}s ...", file=sys.stderr)
+                    reason = f": {last_line}" if last_line else ""
+                    print(f"[graphnav] WARNING: graphify watch exited (exit {watch_proc.returncode}){reason}, restarting in {delay:.0f}s ...", file=sys.stderr)
                     restart_at = now + delay
                 elif now >= restart_at:
-                    watch_proc = _start_watch()
+                    watch_log.close()
+                    watch_proc, watch_log = _start_watch()
                     backoff.record_start(now)
                     restart_at = None
 
@@ -1224,3 +1495,5 @@ def run_watch(
         except subprocess.TimeoutExpired:
             watch_proc.kill()
         return 0
+    finally:
+        watch_log.close()
