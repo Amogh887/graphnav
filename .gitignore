@@ -7,3 +7,5 @@ build/
 graphify-out/
 .pytest_cache/
 *.egg
+eval/regression/results/
+.graphnav-regress/
