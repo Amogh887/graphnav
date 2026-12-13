@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
@@ -46,6 +47,17 @@ def _check_graphify_binary() -> CheckResult:
     except Exception:
         pass
     return CheckResult("ok", "graphify binary", detail)
+
+
+def _check_watchdog() -> CheckResult:
+    try:
+        importlib.import_module("watchdog")
+    except ImportError:
+        return CheckResult(
+            "warn", "watchdog",
+            "not installed — `graphnav watch` will fail; fix: pip install 'graphifyy[watch]'",
+        )
+    return CheckResult("ok", "watchdog", "installed (needed by `graphnav watch`)")
 
 
 def _check_config(config_path: str | None) -> tuple[Config, CheckResult]:
@@ -143,6 +155,7 @@ def _check_index_cache(root: str, cfg: Config, graph_readable: bool) -> CheckRes
         load_bundle(
             graph_path, cfg.graph.skip_patterns,
             relation_weights=cfg.query.edge_relation_weights, repo_root=root,
+            index_bodies=cfg.query.index_file_bodies,
         )
     except Exception:
         return CheckResult("warn", "index cache", "index build failed — will rebuild on query")
@@ -151,7 +164,7 @@ def _check_index_cache(root: str, cfg: Config, graph_readable: bool) -> CheckRes
 
 def run_doctor(root: str, config_path: str | None = None) -> int:
     root = os.path.abspath(root)
-    results = [_check_graphify_binary()]
+    results = [_check_graphify_binary(), _check_watchdog()]
     cfg, config_result = _check_config(config_path)
     results.append(config_result)
     graph_result, graph_readable = _check_graph(root)

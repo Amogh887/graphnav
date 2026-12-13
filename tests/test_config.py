@@ -315,7 +315,7 @@ class TestUnknownKeyWarnings:
         config_file.write_text("[querry]\ntop_k = 9\n")
         cfg, _, warnings = load_config_report(str(config_file))
         assert "unknown section [querry]" in warnings
-        assert cfg.query.top_k == 5
+        assert cfg.query.top_k == 10
 
     def test_unknown_keys_never_fatal(self, tmp_path):
         config_file = tmp_path / "config.toml"
@@ -355,7 +355,7 @@ class TestEdgeRelationWeightsConfig:
 
 class TestRecencyConfigKnob:
     def test_default(self):
-        assert QueryConfig().recency_boost_weight == 0.2
+        assert QueryConfig().recency_boost_weight == 0.0
 
     def test_toml_override(self, tmp_path):
         config_file = tmp_path / "config.toml"
@@ -395,7 +395,7 @@ class TestLoadConfigReport:
         monkeypatch.chdir(tmp_path)
         cfg, source, warnings = load_config_report()
         assert isinstance(cfg, Config)
-        assert cfg.query.top_k == 5
+        assert cfg.query.top_k == 10
         assert source is None
         assert warnings == []
 

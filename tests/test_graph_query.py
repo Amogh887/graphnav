@@ -301,8 +301,18 @@ class TestEdgeRelationWeights:
         return {r.source_file: r.score for r in ranked}
 
     def test_calls_neighbor_boosts_more_than_references(self, tmp_path):
-        scores = self._scores(self._build(tmp_path))
+        idx = self._build(tmp_path, relation_weights={"calls": 1.0, "references": 0.3})
+        scores = self._scores(idx)
         assert scores["calls_linked.py"] > scores["refs_linked.py"]
+
+    def test_default_weights_are_uniform(self):
+        assert set(DEFAULT_RELATION_WEIGHTS.values()) == {1.0}
+        assert UNKNOWN_RELATION_WEIGHT == 1.0
+
+    def test_default_scores_equal_across_relations(self, tmp_path):
+        scores = self._scores(self._build(tmp_path))
+        assert scores["calls_linked.py"] == pytest.approx(scores["refs_linked.py"])
+        assert scores["calls_linked.py"] == pytest.approx(scores["unknown_linked.py"])
 
     def test_user_override_flips_relation_priority(self, tmp_path):
         idx = self._build(tmp_path, relation_weights={"references": 1.0, "calls": 0.1})
@@ -312,6 +322,11 @@ class TestEdgeRelationWeights:
     def test_unknown_relation_gets_unknown_weight(self, tmp_path):
         idx = self._build(tmp_path)
         assert idx.file_neighbors["unknown_linked.py"]["hot3.py"] == UNKNOWN_RELATION_WEIGHT
+
+    def test_unknown_relation_weight_sits_between_custom_weights(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("graphnav.graph_query.UNKNOWN_RELATION_WEIGHT", 0.5)
+        idx = self._build(tmp_path, relation_weights={"calls": 1.0, "references": 0.3})
+        assert idx.file_neighbors["unknown_linked.py"]["hot3.py"] == 0.5
         scores = self._scores(idx)
         assert scores["calls_linked.py"] > scores["unknown_linked.py"] > scores["refs_linked.py"]
 

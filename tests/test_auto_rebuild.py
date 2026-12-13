@@ -92,12 +92,22 @@ class TestMaybeAutoRebuild:
         _make_repo(tmp_path, stale=True)
         pid_file = tmp_path / "graphify-out" / ".graphnav-rebuild.pid"
         pid_file.write_text("999999999")
-        assert maybe_auto_rebuild(str(tmp_path)) is False
-        fake_popen.assert_not_called()
+        assert maybe_auto_rebuild(str(tmp_path)) is True
+        fake_popen.assert_called_once()
+        argv = fake_popen.call_args[0][0]
+        assert "--delay" in argv
+        assert 0 < float(argv[argv.index("--delay") + 1]) <= 60
+        assert argv[-2:] == ["--root", str(tmp_path)]
+
+    def test_no_delay_after_cooldown_elapsed(self, tmp_path, allow_auto, fake_popen):
+        _make_repo(tmp_path, stale=True)
+        pid_file = tmp_path / "graphify-out" / ".graphnav-rebuild.pid"
+        pid_file.write_text("999999999")
         old = time.time() - 120
         os.utime(pid_file, (old, old))
         assert maybe_auto_rebuild(str(tmp_path)) is True
         fake_popen.assert_called_once()
+        assert "--delay" not in fake_popen.call_args[0][0]
 
 
 class TestPackNotes:

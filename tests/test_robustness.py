@@ -61,7 +61,7 @@ class TestConfigRobustness:
         (tmp_path / "config.toml").write_text("[query\ntop_k = 3\n")
         monkeypatch.chdir(tmp_path)
         cfg, source, warnings = load_config_report()
-        assert cfg.query.top_k == 5
+        assert cfg.query.top_k == 10
         assert any("could not parse" in w for w in warnings)
 
     def test_foreign_config_toml_ignored(self, tmp_path, monkeypatch):
@@ -75,7 +75,7 @@ class TestConfigRobustness:
         (tmp_path / "config.toml").write_text('[query]\ntop_k = "five"\n')
         monkeypatch.chdir(tmp_path)
         cfg, source, warnings = load_config_report()
-        assert cfg.query.top_k == 5
+        assert cfg.query.top_k == 10
         assert any("invalid value" in w for w in warnings)
 
     def test_wrong_typed_list_uses_default(self, tmp_path, monkeypatch):

@@ -22,6 +22,11 @@ _NO_GRAPH = (
     "`graphify extract .` first."
 )
 
+_REBUILD_NOTE = (
+    "(graphnav: graph is older than your working tree; rebuilding in the background — "
+    "results below may be stale.)"
+)
+
 
 def _safe_path(root: str, rel: str) -> str:
     t = safe_join(root, rel)
@@ -52,6 +57,7 @@ class GraphTools:
                 self.skip_patterns,
                 relation_weights=self.query_cfg.edge_relation_weights,
                 repo_root=self.root,
+                index_bodies=self.query_cfg.index_file_bodies,
             ).nav
         except (GraphNotFoundError, OSError, json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError):
             return None
@@ -62,8 +68,21 @@ class GraphTools:
             query_cfg=self.query_cfg, auto_rebuild=self.auto_rebuild,
         )
 
+    def _rebuild_aware(self, render, arg: str) -> str:
+        started = maybe_auto_rebuild(self.root, enabled=self.auto_rebuild)
+        text = render(arg)
+        return f"{_REBUILD_NOTE}\n{text}" if started else text
+
     def graph_find(self, query: str) -> str:
-        maybe_auto_rebuild(self.root, enabled=self.auto_rebuild)
+        return self._rebuild_aware(self._find_text, query)
+
+    def graph_neighbors(self, symbol: str) -> str:
+        return self._rebuild_aware(self._neighbors_text, symbol)
+
+    def impact(self, symbol: str) -> str:
+        return self._rebuild_aware(self._impact_text, symbol)
+
+    def _find_text(self, query: str) -> str:
         if self.nav is None:
             return _NO_GRAPH
         hits = self.nav.find_symbols(query, k=8)
@@ -75,8 +94,7 @@ class GraphTools:
         lines += [f"{h['symbol']} — {h['file']}:{h['loc']}" for h in hits]
         return "\n".join(lines)
 
-    def graph_neighbors(self, symbol: str) -> str:
-        maybe_auto_rebuild(self.root, enabled=self.auto_rebuild)
+    def _neighbors_text(self, symbol: str) -> str:
         if self.nav is None:
             return _NO_GRAPH
         r = self.nav.neighbors(symbol)
@@ -103,8 +121,7 @@ class GraphTools:
         except (ValueError, OSError) as exc:
             return f"error: {exc}"
 
-    def impact(self, symbol: str) -> str:
-        maybe_auto_rebuild(self.root, enabled=self.auto_rebuild)
+    def _impact_text(self, symbol: str) -> str:
         if self.nav is None:
             return _NO_GRAPH
         r = self.nav.neighbors(symbol)
